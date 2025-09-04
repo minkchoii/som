@@ -1,0 +1,56 @@
+slam_toolbox:
+  ros__parameters:
+    mode: localization
+    # use_map_saver: false
+    # use_mapping: false
+    # publish_map: false
+
+    map_frame: map
+    odom_frame: odom
+    base_frame: base_link
+    scan_topic: /scan
+
+    use_sim_time: false
+
+    resolution: 0.05
+    map_update_interval: 0.1
+    minimum_travel_distance: 0.00
+    minimum_travel_heading: 0.00  
+
+    use_scan_matching: true
+    loop_closure: true
+    ceres_solver_max_num_iterations: 10
+
+# slam_toolbox:
+#   ros__parameters:
+#     # Frames
+#     map_frame: map
+#     odom_frame: odom
+#     base_frame: base_link
+
+#     # Laser
+#     scan_topic: /scan
+#     use_scan_matching: true
+#     use_scan_barycenter: false
+#     minimum_time_interval: 0.0
+
+#     # Map / update
+#     resolution: 0.05            # 5cm
+#     map_update_interval: 0.5
+#     minimum_travel_distance: 0.02
+#     minimum_travel_heading: 0.0087  # ~1 deg (rad)
+
+#     # Optimization
+#     loop_closure: true
+#     loop_search_maximum_distance: 4.0
+#     solve_out_of_order: true
+#     ceres_solver_max_num_iterations: 10
+
+#     # Misc
+#     transform_timeout: 0.2
+#     tf_buffer_duration: 30.0
+#     stack_size_to_use: 40000000   # 일부 환경에서 필요
+
+#     publish_tf: true
+#     provide_odom_frame: true
+#     use_odometry: false

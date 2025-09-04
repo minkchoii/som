@@ -1,0 +1,287 @@
+# File: ~/ros2_ws/src/my_lidar_subscriber/my_lidar_subscriber/lidar_reader.py
+#
+# Usage:
+#   colcon build --symlink-install
+#   . install/setup.bash
+#   ros2 run my_lidar_subscriber my_lidar_subscriber
+# Then open http://localhost:8000
+#
+# Web UI:
+#   - Live image refreshes every 200 ms
+#   - "Start Recording" begins saving BMP frames to ./recorded_frames/
+#   - "Stop Recording" stops saving
+
+import rclpy
+from rclpy.node import Node
+from sensor_msgs.msg import LaserScan
+
+import math
+import threading
+import io
+import os
+import time
+import json
+from datetime import datetime
+
+from PIL import Image, ImageDraw, ImageFont
+
+import http.server
+import socketserver
+
+# ------------------------- Shared state -------------------------
+latest_image_bytes = None
+image_lock = threading.Lock()
+
+recording_lock = threading.Lock()
+recording = False
+frame_counter = 0
+last_save_ts = 0.0
+
+# Where BMP frames are written
+output_dir = os.path.abspath(os.path.join(os.getcwd(), "recorded_frames"))
+os.makedirs(output_dir, exist_ok=True)
+
+# ------------------------- Visualization -------------------------
+MAX_RANGE_METERS = 20.0
+PIXELS_PER_METER = 50
+IMAGE_SIZE = int(MAX_RANGE_METERS * 2 * PIXELS_PER_METER)  # 2000 px
+
+# Save at most one frame every SAVE_PERIOD seconds (≈200 ms)
+SAVE_PERIOD = 0.200  # seconds
+
+
+class LidarRecorderNode(Node):
+    """
+    Subscribes to /scan, renders axes + LIDAR points (no recognition),
+    publishes a PNG for the web UI, and saves BMP frames while recording.
+    """
+
+    def __init__(self):
+        super().__init__("lidar_recorder_node")
+        self.subscription = self.create_subscription(LaserScan, "/scan", self.scan_callback, 10)
+        self.get_logger().info("LIDAR Recorder Node started. Open http://localhost:8000")
+        # Preload font (optional)
+        try:
+            self.font = ImageFont.load_default()
+        except Exception:
+            self.font = None
+
+    def scan_callback(self, msg: LaserScan):
+        global latest_image_bytes, frame_counter, last_save_ts
+
+        # --- Render base image ---
+        img = Image.new("RGB", (IMAGE_SIZE, IMAGE_SIZE), "black")
+        draw = ImageDraw.Draw(img)
+
+        cx, cy = IMAGE_SIZE // 2, IMAGE_SIZE // 2
+
+        # Axes
+        draw.line([(0, cy), (IMAGE_SIZE, cy)], fill=(50, 50, 50))
+        draw.line([(cx, 0), (cx, IMAGE_SIZE)], fill=(50, 50, 50))
+
+        # Points in green
+        for i, distance in enumerate(msg.ranges):
+            if math.isinf(distance) or distance <= 0.0:
+                continue
+            angle = msg.angle_min + i * msg.angle_increment
+            x = distance * math.cos(angle)
+            y = -distance * math.sin(angle)
+            px = int(cx + x * PIXELS_PER_METER)
+            py = int(cy + y * PIXELS_PER_METER)
+            if 0 <= px < IMAGE_SIZE and 0 <= py < IMAGE_SIZE:
+                draw.ellipse([(px - 1, py - 1), (px + 1, py + 1)], fill=(0, 255, 0))
+
+        # HUD text
+        now_text = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        with recording_lock:
+            rec_state = recording
+            fc = frame_counter
+        hud_lines = [
+            f"Time: {now_text}",
+            f"Recording: {rec_state}",
+            f"Frames: {fc}",
+        ]
+        y_cursor = 6
+        for line in hud_lines:
+            draw.text((6, y_cursor), line, fill=(200, 200, 200), font=self.font)
+            y_cursor += 13
+
+        # Encode to PNG for web
+        png_buf = io.BytesIO()
+        img.save(png_buf, format="PNG")
+        with image_lock:
+            latest_image_bytes = png_buf.getvalue()
+
+        # Save BMP if recording, throttled to SAVE_PERIOD
+        if rec_state:
+            now = time.time()
+            if (now - last_save_ts) >= SAVE_PERIOD:
+                with recording_lock:
+                    fname = os.path.join(output_dir, f"frame_{frame_counter:05d}.bmp")
+                    frame_counter += 1
+                    last_save_ts = now
+                try:
+                    img.save(fname, format="BMP")
+                except Exception as e:
+                    self.get_logger().warn(f"Failed to save {fname}: {e}")
+
+
+# ------------------------- Web server -------------------------
+
+class ThreadingTCPServer(socketserver.ThreadingMixIn, socketserver.TCPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+
+class ImageStreamHandler(http.server.SimpleHTTPRequestHandler):
+    """
+    GET  /             -> web UI
+    GET  /scan.png     -> latest visualization
+    POST /start_record -> start saving BMP frames
+    POST /stop_record  -> stop saving BMP frames
+    GET  /status       -> JSON: recording, frame_count, output_dir
+    """
+
+    def do_GET(self):
+        if self.path == "/":
+            self._serve_index()
+            return
+        if self.path.startswith("/scan.png"):
+            with image_lock:
+                if latest_image_bytes:
+                    self.send_response(200)
+                    self.send_header("Content-Type", "image/png")
+                    self.end_headers()
+                    self.wfile.write(latest_image_bytes)
+                else:
+                    self.send_error(404, "No scan yet.")
+            return
+        if self.path == "/status":
+            with recording_lock:
+                data = {
+                    "recording": recording,
+                    "frame_count": frame_counter,
+                    "output_dir": output_dir,
+                }
+            self._send_json(data)
+            return
+
+        # Fallback to default handler
+        super().do_GET()
+
+    def do_POST(self):
+        global recording
+        if self.path == "/start_record":
+            with recording_lock:
+                recording = True
+            self._send_json({"ok": True, "recording": True})
+            return
+
+        if self.path == "/stop_record":
+            with recording_lock:
+                recording = False
+            self._send_json({"ok": True, "recording": False})
+            return
+
+        self.send_error(404, "Unknown endpoint")
+
+    def _send_json(self, obj, code=200):
+        payload = json.dumps(obj).encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(payload)))
+        self.end_headers()
+        self.wfile.write(payload)
+
+    def _serve_index(self):
+        html = f"""<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8"/>
+  <title>LIDAR Recorder</title>
+  <style>
+    body {{ background:#222; color:#eee; font-family:system-ui, sans-serif; margin:0; padding:16px; }}
+    .controls {{ margin-top:12px; display:flex; gap:8px; align-items:center; flex-wrap:wrap; }}
+    button {{ padding:8px 12px; border:none; border-radius:8px; cursor:pointer; font-weight:600; }}
+    .start {{ background:#16a34a; color:#fff; }}
+    .stop  {{ background:#dc2626; color:#fff; }}
+    .pill  {{ background:#2e2e2e; padding:6px 10px; border-radius:999px; }}
+    img {{ max-width:90vw; height:auto; }}
+    .muted {{ color:#bbb; font-size:12px; }}
+  </style>
+</head>
+<body>
+  <h2>LIDAR Recorder</h2>
+  <div class="muted">Refreshes every 200 ms. Frames save to <code>{output_dir}</code> while recording.</div>
+  <div style="margin-top:10px;">
+    <img id="lidar-stream" src="/scan.png" width="{IMAGE_SIZE}" height="{IMAGE_SIZE}" />
+  </div>
+
+  <div class="controls">
+    <button class="start" onclick="startRec()">Start Recording</button>
+    <button class="stop"  onclick="stopRec()">Stop Recording</button>
+    <span id="status" class="pill">⏺️ Recording: false | Frames: 0</span>
+  </div>
+
+  <script>
+    function refreshImg(){{
+      const img = document.getElementById('lidar-stream');
+      img.src = '/scan.png?' + Date.now();
+    }}
+    setInterval(refreshImg, 200);
+
+    async function startRec(){{
+      await fetch('/start_record', {{method:'POST'}});
+      updateStatus();
+    }}
+    async function stopRec(){{
+      await fetch('/stop_record', {{method:'POST'}});
+      updateStatus();
+    }}
+    async function updateStatus(){{
+      try {{
+        const res = await fetch('/status');
+        const j = await res.json();
+        document.getElementById('status').textContent =
+          '⏺️ Recording: ' + j.recording + ' | Frames: ' + j.frame_count;
+      }} catch(e){{ /* ignore */ }}
+    }}
+    setInterval(updateStatus, 500);
+    updateStatus();
+  </script>
+</body>
+</html>
+"""
+        self.send_response(200)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.end_headers()
+        self.wfile.write(html.encode("utf-8"))
+
+
+# ------------------------- Main -------------------------
+
+def main(args=None):
+    PORT = 8000
+
+    rclpy.init(args=args)
+    node = LidarRecorderNode()
+
+    ros_thread = threading.Thread(target=rclpy.spin, args=(node,), daemon=True)
+    ros_thread.start()
+
+    with ThreadingTCPServer(("", PORT), ImageStreamHandler) as httpd:
+        print(f"Web server started at http://localhost:{PORT}")
+        print(f"Recording directory: {output_dir}")
+        try:
+            httpd.serve_forever()
+        except KeyboardInterrupt:
+            pass
+        finally:
+            print("Shutting down…")
+            httpd.shutdown()
+            node.destroy_node()
+            rclpy.shutdown()
+
+
+if __name__ == "__main__":
+    main()

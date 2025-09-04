@@ -1,0 +1,86 @@
+amcl:
+  ros__parameters:
+    use_sim_time: false
+
+bt_navigator:
+  ros__parameters:
+    use_sim_time: false
+
+controller_server:
+  ros__parameters:
+    use_sim_time: false
+    controller_plugins: ["FollowPath"]
+    FollowPath:
+      plugin: "nav2_regulated_pure_pursuit_controller::RegulatedPurePursuitController"
+
+planner_server:
+  ros__parameters:
+    use_sim_time: false
+    expected_planner_frequency: 10.0
+    planner_plugins: ["GridBased"]
+    GridBased:
+      plugin: "nav2_navfn_planner::NavfnPlanner"
+
+map_server:
+  ros__parameters:
+    use_sim_time: false
+    yaml_filename: "/home/som/slam/my_map.yaml"
+
+# Nav2 global costmap: Static만
+# global_costmap:
+#   global_costmap:
+#     ros__parameters:
+#       global_frame: map
+#       robot_base_frame: base_link
+#       rolling_window: false
+#       plugins: ["static_layer","inflation_layer"]
+#       static_layer:
+#         map_subscribe_transient_local: true
+#       update_frequency: 1.0
+#       publish_frequency: 1.0
+
+# # Nav2 local costmap: Lidar 반영
+# local_costmap:
+#   local_costmap:
+#     ros__parameters:
+#       global_frame: odom
+#       robot_base_frame: base_link
+#       rolling_window: true
+#       width: 5.0
+#       height: 5.0
+#       resolution: 0.05
+#       plugins: ["obstacle_layer","inflation_layer"]
+#       obstacle_layer:
+#         observation_sources: scan
+#         scan:
+#           topic: /scan
+#           data_type: LaserScan
+#           marking: true
+#           clearing: true
+#       update_frequency: 10.0
+#       publish_frequency: 10.0
+
+# collision_monitor:
+#   ros__parameters:
+#     use_sim_time: false
+#     base_frame_id: "base_link"
+#     odom_frame_id: "odom"
+#     global_frame_id: "map"
+#     observation_sources: ["scan"]
+#     scan:
+#       type: "scan"
+#       topic: "/scan"
+#       observation_persistence: 0.0
+#       expected_update_rate: 0.0
+#       min_obstacle_height: 0.0
+#       max_obstacle_height: 2.0
+#       obstacle_max_range: 2.5
+#       obstacle_min_range: 0.1
+#     polygons: ["safety_zone"]
+#     safety_zone:
+#       type: "keepout"
+#       points:
+#         - [0.30,  0.15]
+#         - [0.30, -0.15]
+#         - [-0.30, -0.15]
+#         - [-0.30,  0.15]
