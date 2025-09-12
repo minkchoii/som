@@ -1,0 +1,3 @@
+[submodule "ros2_ws/src/mpu9250_libdriver_ros2/vendor/libdriver"]
+	path = ros2_ws/src/mpu9250_libdriver_ros2/vendor/libdriver
+	url = https://github.com/libdriver/mpu9250.git

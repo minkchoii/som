@@ -2,243 +2,145 @@
 import rclpy
 from rclpy.node import Node
 from geometry_msgs.msg import Twist
+from nav_msgs.msg import Odometry
 import subprocess
-from enum import Enum, auto
 import time
 
-# --- (GPIO 설정 및 set_motor_state 함수는 동일) ---
+# --- GPIO 설정 ---
 CHIP = 'gpiochip4'
 GPIOSET_PATH = '/usr/bin/gpioset'
+
 MOTOR_A_FRONT = 19
 MOTOR_A_BACK  = 26
 MOTOR_B_FRONT = 21
 MOTOR_B_BACK  = 20
 
 def set_motor_state(a_f, a_b, b_f, b_b, label=""):
-    try:
-        cmd = [GPIOSET_PATH, CHIP,
-               f"{MOTOR_A_FRONT}={a_f}", f"{MOTOR_A_BACK}={a_b}",
-               f"{MOTOR_B_FRONT}={b_f}", f"{MOTOR_B_BACK}={b_b}"]
-        subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    except subprocess.CalledProcessError as e:
-        print(f"❌ GPIO 설정에 실패했습니다: {e}")
-    except FileNotFoundError:
-        print(f"❌ '{GPIOSET_PATH}' 명령을 찾을 수 없습니다.")
+    cmd = [GPIOSET_PATH, CHIP,
+           f"{MOTOR_A_FRONT}={a_f}", f"{MOTOR_A_BACK}={a_b}",
+           f"{MOTOR_B_FRONT}={b_f}", f"{MOTOR_B_BACK}={b_b}"]
+    print(f"[GPIO] {label} → {cmd}")
+    subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
-class Phase(Enum):
-    IDLE = auto()
-    FORWARD = auto()
-    TURNING = auto()
-    PRE_TURN_BRAKE = auto()
-    COUNTER_BRAKE = auto()
-    BACKWARD = auto()
-    STOPPED = auto()
+# --- PID 클래스 ---
+class PID:
+    def __init__(self, kp=1.0, ki=0.0, kd=0.0, out_min=-1.0, out_max=1.0):
+        self.kp, self.ki, self.kd = kp, ki, kd
+        self.out_min, self.out_max = out_min, out_max
+        self.integrator = 0.0
+        self.prev_err = 0.0
+        self.prev_t = None
 
-class CmdVelToGpio(Node):
+    def step(self, sp, meas):
+        now = time.time()
+        if self.prev_t is None:
+            self.prev_t = now
+            return 0.0
+        dt = now - self.prev_t
+        err = sp - meas
+
+        # PID 계산
+        self.integrator += err * dt
+        der = (err - self.prev_err) / dt if dt > 1e-3 else 0.0
+        u = self.kp*err + self.ki*self.integrator + self.kd*der
+        u = max(self.out_min, min(self.out_max, u))
+
+        # 상태 저장
+        self.prev_err = err
+        self.prev_t = now
+        return u
+
+# --- ROS2 노드 ---
+class PidBoatController(Node):
     def __init__(self):
-        super().__init__('cmd_vel_to_gpio_controller')
+        super().__init__('pid_boat_controller')
 
-        # 파라미터/상수
-        self.DEAD_ZONE = 0.10
-        self.TURN_ENTER = 0.15     # 회전 진입 임계
-        self.TURN_EXIT  = 0.07     # 회전 탈출 임계 (히스테리시스)
-        self.PRE_BRAKE_MS = 400    # 직전 제동 시간(ms)
-        self.COUNTER_BRAKE_MS = 180 # 반대 제동 시간(ms)
-        self.RETRIGGER_COOLDOWN_MS = 300
+        # PID 컨트롤러
+        self.pid_v = PID(kp=1.0, ki=0.1, kd=0.05)  # 선속도 PID
+        self.pid_w = PID(kp=1.2, ki=0.05, kd=0.02) # 각속도 PID
 
-        # 상태
-        self.phase = Phase.STOPPED
-        self.last_turn_dir = None   # 'left'/'right'
-        self.last_change_ms = self.now_ms()
-        self.cooldown_until = 0
+        # 보트 폭(차동구동용)
+        self.track_width = 0.15  # [m]
 
-        # 타이머 핸들
-        self.timer_handle = None
+        # 보정 값
+        self.L_GAIN = 1.05   # 왼쪽 모터 보정 (1.0 ~ 1.2 정도 테스트)
+        self.R_GAIN = 0.95   # 오른쪽 모터 보정 (0.8 ~ 1.0 정도 테스트)
+        self.min_eff = 0.3   # 최소 유효 출력 (30%)
+        self.deadzone = 0.1  # 출력이 0.1 이하이면 무시
 
-        # ROS I/O
-        self.subscription = self.create_subscription(
-            Twist, '/cmd_vel_smoothed', self.listener_callback, 30)
+        # 목표/측정 속도
+        self.v_cmd, self.w_cmd = 0.0, 0.0
+        self.v_meas, self.w_meas = 0.0, 0.0
 
-        self.get_logger().info("✅ /cmd_vel_smoothed 구독 시작 (GPIO 제어 준비 완료)")
-        set_motor_state(0,0,0,0,"Init Stop")
+        # ROS2 구독
+        self.sub_cmd = self.create_subscription(Twist, "/cmd_vel_nav", self.cb_cmd, 10)
+        self.sub_odom = self.create_subscription(Odometry, "/odom", self.cb_odom, 10)
 
-    # 유틸
-    def now_ms(self):
-        return int(self.get_clock().now().nanoseconds/1e6)
+        # 주기적 제어 루프
+        self.timer = self.create_timer(0.1, self.control_loop)  # 10Hz
 
-    def set_phase(self, new_phase):
-        self.phase = new_phase
-        self.last_change_ms = self.now_ms()
+        self.get_logger().info("✅ PID 기반 보트 제어 노드 시작")
 
-    def cancel_timer(self):
-        if self.timer_handle is not None:
-            self.timer_handle.cancel()
-            self.timer_handle = None
+    def cb_cmd(self, msg: Twist):
+        self.v_cmd = msg.linear.x
+        self.w_cmd = msg.angular.z
+        self.get_logger().info(f"📥 /cmd_vel_nav: v_cmd={self.v_cmd:.2f}, w_cmd={self.w_cmd:.2f}")
 
-    # 모터 동작 프리셋
-    def drive_stop(self, label="Stop"):
-        set_motor_state(0,0,0,0,label)
+    def cb_odom(self, msg: Odometry):
+        self.v_meas = msg.twist.twist.linear.x
+        self.w_meas = msg.twist.twist.angular.z
 
-    def drive_forward(self, label="Forward"):
-        set_motor_state(1,0,1,0,label)
+    def control_loop(self):
+        # PID 계산
+        u_v = self.pid_v.step(self.v_cmd, self.v_meas)
+        u_w = self.pid_w.step(self.w_cmd, self.w_meas)
 
-    def drive_backward(self, label="Backward"):
-        set_motor_state(0,1,0,1,label)
+        # 차동구동 변환
+        left = u_v - (self.track_width/2)*u_w
+        right = u_v + (self.track_width/2)*u_w
 
-    def turn_left_in_place(self, label="Turn Left"):
-        set_motor_state(0,1,1,0,label)
+        # 좌우 게인 보정
+        left *= self.L_GAIN
+        right *= self.R_GAIN
 
-    def turn_right_in_place(self, label="Turn Right"):
-        set_motor_state(1,0,0,1,label)
+        # 최소 유효 듀티 보정
+        left = self.apply_deadzone(left)
+        right = self.apply_deadzone(right)
 
-    def forward_soft_left(self, label="Arc Left"):
-        # 아크 턴(왼쪽 바퀴 정지, 오른쪽 전진) – 이진 제어에서 부드럽게 도는 방법
-        set_motor_state(0,0,1,0,label)
+        # 모터 출력
+        self.set_motor(left, right)
 
-    def forward_soft_right(self, label="Arc Right"):
-        set_motor_state(1,0,0,0,label)
+    def apply_deadzone(self, val):
+        if abs(val) < self.deadzone:
+            return 0.0
+        # 선형 스케일링: deadzone~1 → min_eff~1
+        sign = 1 if val > 0 else -1
+        scaled = (abs(val) - self.deadzone) / (1.0 - self.deadzone)
+        return sign * (self.min_eff + (1.0 - self.min_eff) * scaled)
 
-    # 비동기 전이
-    def start_pre_turn_brake(self, direction):
-        self.get_logger().info("🚢 고속 회전 감지! [직선 제동]을 시작합니다.")
-        self.drive_backward("Pre-Turn Brake")  # 역전으로 브레이크
-        self.set_phase(Phase.PRE_TURN_BRAKE)
+    def set_motor(self, left, right):
+        # GPIO 방식은 듀티 못 쓰고 방향만 전달됨 → 여기선 방향만
+        a_f = a_b = b_f = b_b = 0
+        if left > 0:   a_f = 1
+        elif left < 0: a_b = 1
+        if right > 0:  b_f = 1
+        elif right < 0:b_b = 1
 
-        self.cancel_timer()
-        self.timer_handle = self.create_timer(self.PRE_BRAKE_MS/1000.0,
-                                              lambda: self.on_pre_brake_done(direction))
-
-    def on_pre_brake_done(self, direction):
-        self.cancel_timer()
-        self.get_logger().info("🛑 제동 완료. 회전을 시작합니다.")
-        if direction == 'left':
-            self.turn_left_in_place()
-        else:
-            self.turn_right_in_place()
-        self.last_turn_dir = direction
-        self.set_phase(Phase.TURNING)
-        self.cooldown_until = self.now_ms() + self.RETRIGGER_COOLDOWN_MS
-
-    def start_counter_brake(self):
-        # 호출 전: 반드시 전진 의도가 없을 때만 사용
-        self.get_logger().info("🔄 회전 종료! 관성 상쇄를 위해 [반대 방향 제동]을 시작합니다.")
-        if self.last_turn_dir == 'left':
-            self.turn_right_in_place("Counter-Turn Right")
-        elif self.last_turn_dir == 'right':
-            self.turn_left_in_place("Counter-Turn Left")
-        self.set_phase(Phase.COUNTER_BRAKE)
-
-        self.cancel_timer()
-        self.timer_handle = self.create_timer(self.COUNTER_BRAKE_MS/1000.0,
-                                              self.on_counter_brake_done)
-
-    def on_counter_brake_done(self):
-        self.cancel_timer()
-        self.get_logger().info("🛑 제동 완료. 정지합니다.")
-        self.drive_stop("Stop after Counter-Turn")
-        self.last_turn_dir = None
-        self.set_phase(Phase.STOPPED)
-        self.cooldown_until = self.now_ms() + self.RETRIGGER_COOLDOWN_MS
-
-    # 메인 콜백(논블로킹)
-    def listener_callback(self, msg: Twist):
-        linear  = msg.linear.x
-        angular = msg.angular.z
-
-        abs_ang = abs(angular)
-        now = self.now_ms()
-
-        # 히스테리시스 판정
-        turning_intent = (abs_ang > self.TURN_ENTER) or \
-                         (self.phase == Phase.TURNING and abs_ang > self.TURN_EXIT)
-
-        moving_fwd  = linear > self.DEAD_ZONE
-        moving_back = linear < -self.DEAD_ZONE
-
-        # 쿨다운 중 재트리거 방지
-        in_cooldown = now < self.cooldown_until
-
-        # 1) 후진 명령은 항상 최우선
-        if moving_back:
-            self.cancel_timer()
-            self.drive_backward()
-            self.set_phase(Phase.BACKWARD)
-            self.last_turn_dir = None
-            return
-
-        # 2) 회전 의도 존재
-        if turning_intent:
-            # 전진 동시 요청이면: 아크 턴으로 처리(전진보다 회전 의도에 가중치)
-            if moving_fwd and self.phase not in (Phase.PRE_TURN_BRAKE, Phase.TURNING):
-                # 고속 → 회전 첫 진입: 프리브레이크 후 제자리 회전
-                if not in_cooldown:
-                    direction = 'left' if angular > 0 else 'right'
-                    self.start_pre_turn_brake(direction)
-                return
-
-            # 이미 회전 중이면 유지
-            if self.phase == Phase.TURNING:
-                # 방향 갱신(좌↔우 변경 시 즉시 반영)
-                desired_dir = 'left' if angular > 0 else 'right'
-                if desired_dir != self.last_turn_dir and not in_cooldown:
-                    if desired_dir == 'left':
-                        self.turn_left_in_place("Turn Dir Switch->Left")
-                    else:
-                        self.turn_right_in_place("Turn Dir Switch->Right")
-                    self.last_turn_dir = desired_dir
-                return
-
-            # 전진+회전은 낮은 속도의 아크 턴으로 (콜백 즉시 응답)
-            if moving_fwd and self.phase == Phase.FORWARD:
-                if angular > 0:
-                    self.forward_soft_left()
-                else:
-                    self.forward_soft_right()
-                return
-
-        # 3) 회전 의도 없음
-        if not turning_intent:
-            # 회전에서 벗어난 경우: 전진 명령이 살아 있으면 **반대 제동 스킵**
-            if self.phase in (Phase.PRE_TURN_BRAKE, Phase.TURNING, Phase.COUNTER_BRAKE):
-                if moving_fwd:
-                    self.cancel_timer()
-                    self.drive_forward("Resume Forward (no counter)")
-                    self.set_phase(Phase.FORWARD)
-                    self.last_turn_dir = None
-                    return
-                else:
-                    # 정지 의도일 때만 반대 제동
-                    if self.phase != Phase.COUNTER_BRAKE and not in_cooldown:
-                        self.start_counter_brake()
-                    return
-
-            # 일반 전진/정지
-            if moving_fwd:
-                if self.phase != Phase.FORWARD:
-                    self.cancel_timer()
-                    self.drive_forward()
-                    self.set_phase(Phase.FORWARD)
-                return
-            else:
-                if self.phase != Phase.STOPPED:
-                    self.cancel_timer()
-                    self.drive_stop()
-                    self.set_phase(Phase.STOPPED)
-                return
-
+        set_motor_state(a_f, a_b, b_f, b_b, label=f"L:{left:.2f} R:{right:.2f}")
 
 def main(args=None):
     rclpy.init(args=args)
-    node = CmdVelToGpio()
+    node = PidBoatController()
     try:
         rclpy.spin(node)
     except KeyboardInterrupt:
-        node.get_logger().info('🛑 키보드 인터럽트로 노드를 종료합니다.')
+        print("\n⛔ Ctrl+C detected → 모터 정지")
+        set_motor_state(0,0,0,0,"Emergency Stop")
     finally:
-        node.get_logger().info('🔌 모터를 정지하고 노드를 종료합니다.')
-        set_motor_state(0, 0, 0, 0, label="Shutdown Stop")
         node.destroy_node()
         rclpy.shutdown()
+        # 혹시라도 안전을 위해 한 번 더 정지 명령
+        set_motor_state(0,0,0,0,"Final Stop")
 
-if __name__ == '__main__':
+if __name__ == "__main__":
     main()

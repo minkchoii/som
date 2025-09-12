@@ -18,6 +18,7 @@ slam_toolbox:
     minimum_travel_heading: 0.00  
 
     use_scan_matching: true
+    use_odometry: true
     loop_closure: true
     ceres_solver_max_num_iterations: 10
 
